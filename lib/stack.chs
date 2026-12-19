@@ -813,3 +813,301 @@ task fmap_clear(m: LIST<TEXT>) -> LIST<TEXT>:
     cap: NUMBER = call fmap_hdr([m], 0)
     seed: NUMBER = call fmap_hdr([m], 2)
     return call fmap_new([cap], [seed])
+
+# Single-probe `FixedHashMap` `get_or_insert`: inserts `default_val` only if `key` is absent.
+# @pure
+# @param  m            LIST<TEXT>  FixedHashMap state.
+# @param  key          SLICE       Lookup/insert key.
+# @param  default_val  SLICE       Default value if absent.
+# @return LIST<TEXT> Updated FixedHashMap.
+task fmap_get_or_insert(m: LIST<TEXT>, key: SLICE, default_val: SLICE) -> LIST<TEXT>:
+    idx: NUMBER = call fmap_insert_slot([m], [key])
+    if [idx] < 0:
+        return [m]
+    get [m][3 + [idx]] or "\x01" -> [cur]
+    if not ([cur] is "\x01") and not ([cur] is "\x02"):
+        return [m]
+    nlen: NUMBER = call fmap_len([m]) + 1
+    return call fmap_rebuild([m], [nlen], [idx], "[key]\x1f[default_val]")
+
+# Single-probe `FixedHashMap` numeric counter update (`entry(key).or_insert(0) += delta`).
+# @pure
+# @param  m      LIST<TEXT>  FixedHashMap state.
+# @param  key    SLICE       Counter key.
+# @param  delta  NUMBER      Increment delta.
+# @return LIST<TEXT> Updated FixedHashMap.
+task fmap_entry_inc(m: LIST<TEXT>, key: SLICE, delta: NUMBER) -> LIST<TEXT>:
+    idx: NUMBER = call fmap_insert_slot([m], [key])
+    if [idx] < 0:
+        return [m]
+    get [m][3 + [idx]] or "\x01" -> [cur]
+    if [cur] is "\x01" or [cur] is "\x02":
+        nlen: NUMBER = call fmap_len([m]) + 1
+        return call fmap_rebuild([m], [nlen], [idx], "[key]\x1f[delta]")
+    cur_sl: SLICE = [cur]
+    vs: SLICE = call slot_val([cur_sl])
+    vs_txt: TEXT = "[vs]"
+    to number [vs_txt] -> [v] or:
+        return [m]
+    nv: NUMBER = [v] + [delta]
+    len: NUMBER = call fmap_len([m])
+    return call fmap_rebuild([m], [len], [idx], "[key]\x1f[nv]")
+
+# -----------------------------------------------------------------------------
+# 5. LruCache (Stack-First Fixed-Capacity LRU with Intrusive Doubly-Linked List)
+#    Layout: [cap, len, head, tail, node0(key,val,prev,next), ...]
+# -----------------------------------------------------------------------------
+
+# Create a fixed-capacity `LruCache` with capacity `cap`.
+# @pure
+# @param  cap  NUMBER  Maximum entries (>= 1).
+# @return LIST<TEXT> Initialized LruCache.
+task lru_new(cap: NUMBER) -> LIST<TEXT>:
+    mut c: NUMBER = [cap]
+    if [c] < 1:
+        c = 1
+    mut out: LIST<TEXT> = ["[c]", "0", "-1", "-1"]
+    repeat [c] times:
+        add "\x01" to [out]
+        add "" to [out]
+        add "-1" to [out]
+        add "-1" to [out]
+    return [out]
+
+# Parse integer field from `LruCache` list at `idx`.
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  idx  NUMBER      List index.
+# @return NUMBER Parsed integer.
+task lru_num(c: LIST<TEXT>, idx: NUMBER) -> NUMBER:
+    get [c][idx] or "-1" -> [s]
+    to number [s] -> [n] or:
+        return -1
+    return [n]
+
+# Return fixed capacity of `LruCache`.
+# @pure
+# @param  c  LIST<TEXT>  LruCache state.
+# @return NUMBER Capacity.
+task lru_capacity(c: LIST<TEXT>) -> NUMBER:
+    return call lru_num([c], 0)
+
+# Return current entry count of `LruCache`.
+# @pure
+# @param  c  LIST<TEXT>  LruCache state.
+# @return NUMBER Entry count.
+task lru_len(c: LIST<TEXT>) -> NUMBER:
+    return call lru_num([c], 1)
+
+# Return true if `LruCache` is empty.
+# @pure
+# @param  c  LIST<TEXT>  LruCache state.
+# @return FLAG True if empty.
+#[allow(W014)]
+task lru_is_empty(c: LIST<TEXT>) -> FLAG:
+    return call lru_len([c]) == 0
+
+# Find node index for `key` in `LruCache` (`>= 0` if found, `-1` if absent).
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Lookup key.
+# @return NUMBER Node index or -1.
+task lru_find_node(c: LIST<TEXT>, key: SLICE) -> NUMBER:
+    cap: NUMBER = call lru_capacity([c])
+    mut i: NUMBER = 0
+    repeat [cap] times:
+        get [c][4 + [i] * 4] or "\x01" -> [nk]
+        i += 1
+        skip if [nk] is "\x01"
+        nk_sl: SLICE = [nk]
+        if call eq_slice([nk_sl], [key]):
+            return [i] - 1
+    return -1
+
+# Find first free node slot in `LruCache` (`-1` if full).
+# @pure
+# @param  c  LIST<TEXT>  LruCache state.
+# @return NUMBER Free node index or -1.
+task lru_find_free(c: LIST<TEXT>) -> NUMBER:
+    cap: NUMBER = call lru_capacity([c])
+    mut i: NUMBER = 0
+    repeat [cap] times:
+        get [c][4 + [i] * 4] or "\x01" -> [nk]
+        if [nk] is "\x01":
+            return [i]
+        i += 1
+    return -1
+
+# Return true if `LruCache` contains `key` without modifying order.
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Lookup key.
+# @return FLAG True if present.
+task lru_contains_key(c: LIST<TEXT>, key: SLICE) -> FLAG:
+    return call lru_find_node([c], [key]) >= 0
+
+# Peek value for `key` in `LruCache` without modifying LRU order (0 allocations).
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Lookup key.
+# @return Result<SLICE, ColErr> Value slice or Empty.
+task lru_peek(c: LIST<TEXT>, key: SLICE) -> Result<SLICE, ColErr>:
+    idx: NUMBER = call lru_find_node([c], [key])
+    if [idx] < 0:
+        return Err(ColErr.Empty)
+    get [c][4 + [idx] * 4 + 1] or "" -> [val]
+    val_sl: SLICE = [val]
+    return Ok([val_sl])
+
+# Read value for `key` (pair with `lru_get_touch` to promote to MRU).
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Lookup key.
+# @return Result<SLICE, ColErr> Value slice or Empty.
+task lru_get_val(c: LIST<TEXT>, key: SLICE) -> Result<SLICE, ColErr>:
+    return call lru_peek([c], [key])
+
+# Return the LRU key that would be evicted if `key` is inserted when full.
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Candidate key.
+# @return Result<SLICE, ColErr> Evicted key slice or Empty.
+task lru_evicted_key(c: LIST<TEXT>, key: SLICE) -> Result<SLICE, ColErr>:
+    if call lru_len([c]) < call lru_capacity([c]):
+        return Err(ColErr.Empty)
+    if call lru_contains_key([c], [key]):
+        return Err(ColErr.Empty)
+    tail: NUMBER = call lru_num([c], 3)
+    if [tail] < 0:
+        return Err(ColErr.Empty)
+    get [c][4 + [tail] * 4] or "" -> [ek]
+    ek_sl: SLICE = [ek]
+    return Ok([ek_sl])
+
+# Replace single element at `pos` in `LruCache` list.
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  pos  NUMBER      Absolute list index.
+# @param  val  TEXT        New string value.
+# @return LIST<TEXT> Updated LruCache.
+#[allow(W014)]
+task lru_set_slot(c: LIST<TEXT>, pos: NUMBER, val: TEXT) -> LIST<TEXT>:
+    n: NUMBER = count of [c]
+    mut out: LIST<TEXT> = []
+    mut i: NUMBER = 0
+    repeat [n] times:
+        if [i] == [pos]:
+            add [val] to [out]
+        else:
+            get [c][i] or "" -> [cur]
+            add [cur] to [out]
+        i += 1
+    return [out]
+
+# Unlink node `idx` from the intrusive doubly-linked list in O(1).
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  idx  NUMBER      Node index.
+# @return LIST<TEXT> Updated LruCache with `idx` unlinked.
+#[allow(W014)]
+task lru_unlink(c: LIST<TEXT>, idx: NUMBER) -> LIST<TEXT>:
+    prev: NUMBER = call lru_num([c], 4 + [idx] * 4 + 2)
+    next: NUMBER = call lru_num([c], 4 + [idx] * 4 + 3)
+    mut cur: LIST<TEXT> = [c]
+    if [prev] >= 0:
+        cur = call lru_set_slot([cur], 4 + [prev] * 4 + 3, "[next]")
+    else:
+        cur = call lru_set_slot([cur], 2, "[next]")
+    if [next] >= 0:
+        cur = call lru_set_slot([cur], 4 + [next] * 4 + 2, "[prev]")
+    else:
+        cur = call lru_set_slot([cur], 3, "[prev]")
+    cur = call lru_set_slot([cur], 4 + [idx] * 4 + 2, "-1")
+    return call lru_set_slot([cur], 4 + [idx] * 4 + 3, "-1")
+
+# Link unlinked node `idx` as the new MRU `head` in O(1).
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  idx  NUMBER      Node index.
+# @return LIST<TEXT> Updated LruCache with `idx` at MRU head.
+task lru_link_front(c: LIST<TEXT>, idx: NUMBER) -> LIST<TEXT>:
+    head: NUMBER = call lru_num([c], 2)
+    tail: NUMBER = call lru_num([c], 3)
+    mut cur: LIST<TEXT> = call lru_set_slot([c], 4 + [idx] * 4 + 2, "-1")
+    cur = call lru_set_slot([cur], 4 + [idx] * 4 + 3, "[head]")
+    if [head] >= 0:
+        cur = call lru_set_slot([cur], 4 + [head] * 4 + 2, "[idx]")
+    cur = call lru_set_slot([cur], 2, "[idx]")
+    if [tail] < 0:
+        cur = call lru_set_slot([cur], 3, "[idx]")
+    return [cur]
+
+# Promote `key` to MRU head in O(1) if present.
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Accessed key.
+# @return LIST<TEXT> Updated LruCache.
+#[allow(W014)]
+task lru_get_touch(c: LIST<TEXT>, key: SLICE) -> LIST<TEXT>:
+    idx: NUMBER = call lru_find_node([c], [key])
+    if [idx] < 0:
+        return [c]
+    head: NUMBER = call lru_num([c], 2)
+    if [idx] == [head]:
+        return [c]
+    cur: LIST<TEXT> = call lru_unlink([c], [idx])
+    return call lru_link_front([cur], [idx])
+
+# Insert a new `(key, val)` into `LruCache` (evicting LRU tail if full).
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Entry key.
+# @param  val  SLICE       Entry value.
+# @return LIST<TEXT> Updated LruCache.
+task lru_put_new(c: LIST<TEXT>, key: SLICE, val: SLICE) -> LIST<TEXT>:
+    free_idx: NUMBER = call lru_find_free([c].clone())
+    if [free_idx] >= 0:
+        len: NUMBER = call lru_len([c].clone()) + 1
+        mut cur: LIST<TEXT> = call lru_set_slot([c], 1, "[len]")
+        cur = call lru_set_slot([cur], 4 + [free_idx] * 4, "[key]")
+        cur = call lru_set_slot([cur], 4 + [free_idx] * 4 + 1, "[val]")
+        return call lru_link_front([cur], [free_idx])
+    tail: NUMBER = call lru_num([c].clone(), 3)
+    mut cur: LIST<TEXT> = call lru_unlink([c], [tail])
+    cur = call lru_set_slot([cur], 4 + [tail] * 4, "[key]")
+    cur = call lru_set_slot([cur], 4 + [tail] * 4 + 1, "[val]")
+    return call lru_link_front([cur], [tail])
+
+# Insert or update `(key, val)` in `LruCache`, evicting LRU tail in O(1) if full.
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Entry key.
+# @param  val  SLICE       Entry value.
+# @return LIST<TEXT> Updated LruCache.
+#[allow(W014)]
+task lru_put(c: LIST<TEXT>, key: SLICE, val: SLICE) -> LIST<TEXT>:
+    existing: NUMBER = call lru_find_node([c].clone(), [key])
+    if [existing] < 0:
+        return call lru_put_new([c], [key], [val])
+    cur: LIST<TEXT> = call lru_set_slot([c], 4 + [existing] * 4 + 1, "[val]")
+    return call lru_get_touch([cur], [key])
+
+# Remove `key` from `LruCache` in O(1) unlink (handles head, tail, middle).
+# @pure
+# @param  c    LIST<TEXT>  LruCache state.
+# @param  key  SLICE       Key to remove.
+# @return LIST<TEXT> Updated LruCache.
+task lru_remove(c: LIST<TEXT>, key: SLICE) -> LIST<TEXT>:
+    idx: NUMBER = call lru_find_node([c], [key])
+    if [idx] < 0:
+        return [c]
+    len: NUMBER = call lru_len([c]) - 1
+    mut cur: LIST<TEXT> = call lru_unlink([c], [idx])
+    cur = call lru_set_slot([cur], 1, "[len]")
+    cur = call lru_set_slot([cur], 4 + [idx] * 4, "\x01")
+    return call lru_set_slot([cur], 4 + [idx] * 4 + 1, "")
+
+# Clear all entries in `LruCache` preserving capacity.
+# @pure
+# @param  c  LIST<TEXT>  LruCache state.
+# @return LIST<TEXT> Empty LruCache.
+task lru_clear(c: LIST<TEXT>) -> LIST<TEXT>:
+    return call lru_new(call lru_capacity([c]))

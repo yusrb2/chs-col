@@ -3,6 +3,7 @@
 import "./core.chs"
 import "./stack.chs"
 import "./arena.chs"
+import "./algo.chs"
 
 # -----------------------------------------------------------------------------
 # Inline Unit & Integration Tests
@@ -214,3 +215,144 @@ bench "HashMap insert + ArenaVec push (arena_trim)":
     hm = call hmap_insert([a], [hm], "k1", "v1")
     call arena_trim()
     _sink: black_box([hm])
+
+test "v0.2 Entry API: get_or_insert and word-count entry_inc with rehash":
+    mut fm: LIST<TEXT> = call fmap_new(4, 99)
+    fm = call fmap_get_or_insert([fm], "host", "localhost")
+    fm = call fmap_get_or_insert([fm], "host", "ignored")
+    gh: call fmap_get([fm], "host")
+    assert [gh].is_ok()
+    fm = call fmap_entry_inc([fm], "hits", 1)
+    fm = call fmap_entry_inc([fm], "hits", 4)
+    hits_r: call fmap_get([fm], "hits")
+    assert [hits_r].is_ok()
+    a: NUMBER = 0
+    mut hm: LIST<TEXT> = call hmap_with_seed([a], 4, 31337)
+    hm = call hmap_entry_inc([a], [hm], "w1", 2)
+    hm = call hmap_entry_inc([a], [hm], "w2", 1)
+    hm = call hmap_entry_inc([a], [hm], "w3", 1)
+    hm = call hmap_entry_inc([a], [hm], "w1", 3)
+    hm = call hmap_get_or_insert([a], [hm], "w4", "init")
+    assert call hmap_capacity([hm]) >= 8
+    assert call hmap_len([hm]) is 4
+
+test "v0.2 SlotMap: generational ABA protection, reuse, and iter":
+    a: NUMBER = 0
+    mut sm: LIST<NUMBER> = call smap_with_capacity([a], 4)
+    k1: NUMBER = call smap_next_key([sm])
+    sm = call smap_insert([a], [sm], 100)
+    k2: NUMBER = call smap_next_key([sm])
+    sm = call smap_insert([a], [sm], 200)
+    assert call smap_len([sm]) is 2
+    g1: call smap_get([sm], [k1])
+    assert [g1].is_ok()
+    sm = call smap_set([sm], [k1], 150)
+    sm = call smap_remove([sm], [k1])
+    assert not call smap_get([sm], [k1]).is_ok()
+    k1_reused: NUMBER = call smap_next_key([sm])
+    sm = call smap_insert([a], [sm], 300)
+    idx_reused: NUMBER = call slot_key_idx([k1_reused])
+    idx_orig: NUMBER = call slot_key_idx([k1])
+    assert ([idx_reused] - [idx_orig]) < 0.001 and ([idx_orig] - [idx_reused]) < 0.001
+    assert not call smap_get([sm], [k1]).is_ok()
+    assert call smap_get([sm], [k1_reused]).is_ok()
+    assert call smap_get([sm], [k2]).is_ok()
+    vals: LIST<NUMBER> = call smap_iter_vals([sm])
+    assert count of [vals] is 2
+
+test "v0.2 IndexMap: insertion order, in-place update, swap_remove vs shift_remove":
+    a: NUMBER = 0
+    mut im: LIST<TEXT> = call imap_with_capacity([a], 4)
+    im = call imap_insert([a], [im], "first", "1")
+    im = call imap_insert([a], [im], "second", "2")
+    im = call imap_insert([a], [im], "third", "3")
+    im = call imap_insert([a], [im], "fourth", "4")
+    im = call imap_insert([a], [im], "second", "22")
+    e1: call imap_get_index([im], 1)
+    assert [e1].is_ok()
+    assert call imap_get([im], "second").is_ok()
+    im_shift: LIST<TEXT> = call imap_shift_remove([im], "second")
+    assert call imap_len([im_shift]) is 3
+    assert not call imap_contains_key([im_shift], "second")
+    assert call imap_get([im_shift], "third").is_ok()
+    im_swap: LIST<TEXT> = call imap_swap_remove([im], "first")
+    assert call imap_len([im_swap]) is 3
+    assert call imap_get([im_swap], "fourth").is_ok()
+
+test "v0.2 LruCache: eviction, MRU touch, peek non-mutating, remove head/mid/tail":
+    mut c: LIST<TEXT> = call lru_new(3)
+    c = call lru_put([c], "a", "1")
+    c = call lru_put([c], "b", "2")
+    c = call lru_put([c], "c", "3")
+    assert call lru_len([c]) is 3
+    # Peek "a" does NOT promote it; "a" remains LRU tail
+    assert call lru_peek([c], "a").is_ok()
+    ev1: call lru_evicted_key([c], "d")
+    assert [ev1].is_ok()
+    # Touch "a" -> promotes "a" to MRU head, making "b" the LRU tail
+    c = call lru_get_touch([c], "a")
+    c = call lru_put([c], "d", "4")
+    assert not call lru_contains_key([c], "b")
+    assert call lru_contains_key([c], "a")
+    # Remove head ("d"), tail ("c"), and remaining ("a")
+    c = call lru_remove([c], "d")
+    c = call lru_remove([c], "c")
+    assert call lru_len([c]) is 1
+    c = call lru_remove([c], "a")
+    assert call lru_is_empty([c]) is true
+
+test "v0.2 Algo: Introsort, binary_search, bounds, and dedup":
+    empty_l: LIST<NUMBER> = []
+    assert call is_sorted_num(call sort_unstable_num([empty_l])) is true
+    one_l: LIST<NUMBER> = [7]
+    assert call is_sorted_num(call sort_unstable_num([one_l])) is true
+    rev_l: LIST<NUMBER> = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    s_rev: LIST<NUMBER> = call sort_unstable_num([rev_l])
+    assert call is_sorted_num([s_rev]) is true
+    eq_l: LIST<NUMBER> = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+    s_eq: LIST<NUMBER> = call sort_unstable_num([eq_l])
+    assert call is_sorted_num([s_eq]) is true
+    d_eq: LIST<NUMBER> = call dedup_num([s_eq])
+    assert count of [d_eq] is 1
+    # 24-element unsorted list triggers median-of-three quicksort + insertion sort
+    unsorted: LIST<NUMBER> = [24, 3, 19, 7, 7, 1, 42, 15, 0, 11, 8, 33, 2, 19, 5, 13, 21, 34, 4, 9, 12, 6, 18, 10]
+    sorted: LIST<NUMBER> = call sort_unstable_num([unsorted])
+    assert call is_sorted_num([sorted]) is true
+    bs_ok: call binary_search_num([sorted], 19)
+    assert [bs_ok].is_ok()
+    bs_miss: call binary_search_num([sorted], 14)
+    assert not [bs_miss].is_ok()
+    # Zero-alloc SLICE binary search ("abdfg")
+    assert call is_sorted_bytes("abdfg") is true
+    assert call binary_search_bytes("abdfg", 100).is_ok()
+    assert not call binary_search_bytes("abdfg", 99).is_ok()
+
+bench "v0.2 LruCache peek (0 alloc)":
+    c: LIST<TEXT> = ["3", "2", "1", "0", "a", "1", "-1", "1", "b", "2", "0", "-1", "\x01", "", "-1", "-1"]
+    r: call lru_peek([c], "b")
+    _sink: black_box([r])
+
+bench "v0.2 binary_search_bytes (0 alloc)":
+    r: call binary_search_bytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 90)
+    _sink: black_box([r])
+
+bench "v0.2 is_sorted_bytes (0 alloc)":
+    ok: FLAG = call is_sorted_bytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+    _sink: black_box([ok])
+
+bench "v0.2 SlotMap smap_get (0 alloc)":
+    sm: LIST<NUMBER> = [4, 2, 2, 1, 1, 100, 1, 1, 200, 0, 1, 3, 0, 1, -1]
+    k: NUMBER = 1048577
+    r: call smap_get([sm], [k])
+    _sink: black_box([r])
+
+bench "v0.2 IndexMap imap_get":
+    im: LIST<TEXT> = ["4", "2", "0", "987654321", "-1", "0", "-1", "1", "first\x1f1", "second\x1f2"]
+    r: call imap_get([im], "second")
+    _sink: black_box([r])
+
+bench "v0.2 Introsort 24 elements":
+    xs: LIST<NUMBER> = [24, 3, 19, 7, 7, 1, 42, 15, 0, 11, 8, 33, 2, 19, 5, 13, 21, 34, 4, 9, 12, 6, 18, 10]
+    s: LIST<NUMBER> = call sort_unstable_num([xs])
+    call arena_trim()
+    _sink: black_box([s])

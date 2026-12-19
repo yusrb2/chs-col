@@ -689,3 +689,561 @@ task min_heap_peek(h: LIST<NUMBER>) -> Result<NUMBER, ColErr>:
         return Err(ColErr.Empty)
     get [h][2] or 0 -> [v]
     return Ok(0 - [v])
+
+# -----------------------------------------------------------------------------
+# 5. HashMap Entry API (Single-Probe, No Double-Hashing)
+# -----------------------------------------------------------------------------
+
+# Single-probe `HashMap` `get_or_insert`: rehashes if needed, probes once, and
+# inserts `default_val` only when `key` is absent.
+# @param  arena_id     NUMBER      Arena handle.
+# @param  m            LIST<TEXT>  HashMap state.
+# @param  key          SLICE       Lookup/insert key.
+# @param  default_val  SLICE       Default value if absent.
+# @return LIST<TEXT> Updated HashMap.
+task hmap_get_or_insert(arena_id: NUMBER, m: LIST<TEXT>, key: SLICE, default_val: SLICE) -> LIST<TEXT>:
+    cap: NUMBER = call hmap_hdr([m], 0)
+    len: NUMBER = call hmap_hdr([m], 1)
+    tombs: NUMBER = call hmap_hdr([m], 2)
+    mut cur: LIST<TEXT> = [m]
+    if ([len] + [tombs] + 1) * 4 >= [cap] * 3:
+        cur = call hmap_rehash([arena_id], [cur], [cap] * 2)
+    idx: NUMBER = call hmap_insert_slot([cur], [key])
+    if [idx] < 0:
+        return [cur]
+    get [cur][4 + [idx]] or "\x01" -> [slot]
+    if not ([slot] is "\x01") and not ([slot] is "\x02"):
+        return [cur]
+    nlen: NUMBER = call hmap_hdr([cur], 1) + 1
+    mut ntombs: NUMBER = call hmap_hdr([cur], 2)
+    if [slot] is "\x02":
+        ntombs = [ntombs] - 1
+    return call hmap_rebuild([cur], [nlen], [ntombs], [idx], "[key]\x1f[default_val]")
+
+# Single-probe `HashMap` numeric counter update (`entry(key).or_insert(0) += delta`).
+# @param  arena_id  NUMBER      Arena handle.
+# @param  m         LIST<TEXT>  HashMap state.
+# @param  key       SLICE       Counter key.
+# @param  delta     NUMBER      Increment delta.
+# @return LIST<TEXT> Updated HashMap.
+task hmap_entry_inc(arena_id: NUMBER, m: LIST<TEXT>, key: SLICE, delta: NUMBER) -> LIST<TEXT>:
+    cap: NUMBER = call hmap_hdr([m], 0)
+    len: NUMBER = call hmap_hdr([m], 1)
+    tombs: NUMBER = call hmap_hdr([m], 2)
+    mut cur: LIST<TEXT> = [m]
+    if ([len] + [tombs] + 1) * 4 >= [cap] * 3:
+        cur = call hmap_rehash([arena_id], [cur], [cap] * 2)
+    idx: NUMBER = call hmap_insert_slot([cur], [key])
+    if [idx] < 0:
+        return [cur]
+    get [cur][4 + [idx]] or "\x01" -> [slot]
+    nlen: NUMBER = call hmap_hdr([cur], 1)
+    ntombs: NUMBER = call hmap_hdr([cur], 2)
+    if [slot] is "\x01":
+        return call hmap_rebuild([cur], [nlen] + 1, [ntombs], [idx], "[key]\x1f[delta]")
+    if [slot] is "\x02":
+        return call hmap_rebuild([cur], [nlen] + 1, [ntombs] - 1, [idx], "[key]\x1f[delta]")
+    slot_sl: SLICE = [slot]
+    vs: SLICE = call slot_val([slot_sl])
+    vs_txt: TEXT = "[vs]"
+    to number [vs_txt] -> [v] or:
+        return [cur]
+    nv: NUMBER = [v] + [delta]
+    return call hmap_rebuild([cur], [nlen], [ntombs], [idx], "[key]\x1f[nv]")
+
+# -----------------------------------------------------------------------------
+# 6. SlotMap (Generational Arena with O(1) Free-List & ABA Protection)
+#    SlotKey packed in 40 bits (<= 53-bit exact mantissa): gen * 1048576 + idx
+#    Layout: [cap, len, free_head, s0_state, s0_gen, s0_val_or_next, ...]
+# -----------------------------------------------------------------------------
+
+# Slot occupancy state enum (1-byte uint8_t tag, 0 padding).
+#[derive(Debug, Eq, Clone)]
+enum SlotState:
+    Free
+    Occupied
+
+# Pack `(idx, gen)` into a single 40-bit exact `SlotKey` handle.
+# @pure
+# @param  idx  NUMBER  Slot index (0..1048575).
+# @param  gen  NUMBER  Generation counter (1..1048575).
+# @return NUMBER Packed SlotKey.
+task slot_key_pack(idx: NUMBER, gen: NUMBER) -> NUMBER:
+    return [gen] * 1048576 + [idx]
+
+# Extract slot index from a packed `SlotKey`.
+# @pure
+# @param  key  NUMBER  Packed SlotKey.
+# @return NUMBER Slot index.
+task slot_key_idx(key: NUMBER) -> NUMBER:
+    return [key] % 1048576
+
+# Extract generation counter from a packed `SlotKey`.
+# @pure
+# @param  key  NUMBER  Packed SlotKey.
+# @return NUMBER Generation counter.
+task slot_key_gen(key: NUMBER) -> NUMBER:
+    idx: NUMBER = [key] % 1048576
+    return ([key] - [idx]) / 1048576
+
+# Create a `SlotMap` in `arena_id` with initial capacity `cap`.
+# @param  arena_id  NUMBER  Arena handle.
+# @param  cap       NUMBER  Initial slot capacity.
+# @return LIST<NUMBER> Initialized SlotMap.
+task smap_with_capacity(arena_id: NUMBER, cap: NUMBER) -> LIST<NUMBER>:
+    mut c: NUMBER = [cap]
+    if [arena_id] < 0 or [c] < 4:
+        c = 4
+    mut sm: LIST<NUMBER> = [[c], 0, 0]
+    mut i: NUMBER = 0
+    repeat [c] times:
+        add 0 to [sm]
+        add 1 to [sm]
+        if [i] + 1 < [c]:
+            add [i] + 1 to [sm]
+        else:
+            add -1 to [sm]
+        i += 1
+    return [sm]
+
+# Return active entry count in `SlotMap`.
+# @pure
+# @param  sm  LIST<NUMBER>  SlotMap state.
+# @return NUMBER Active element count.
+task smap_len(sm: LIST<NUMBER>) -> NUMBER:
+    get [sm][1] or 0 -> [n]
+    return [n]
+
+# Return true if `SlotMap` is empty.
+# @pure
+# @param  sm  LIST<NUMBER>  SlotMap state.
+# @return FLAG True if empty.
+#[allow(W014)]
+task smap_is_empty(sm: LIST<NUMBER>) -> FLAG:
+    return call smap_len([sm]) == 0
+
+# Compute the `SlotKey` that the next `smap_insert` call will assign.
+# @pure
+# @param  sm  LIST<NUMBER>  SlotMap state.
+# @return NUMBER Next packed SlotKey.
+task smap_next_key(sm: LIST<NUMBER>) -> NUMBER:
+    get [sm][0] or 4 -> [cap]
+    get [sm][2] or -1 -> [fhead]
+    if [fhead] >= 0:
+        get [sm][3 + [fhead] * 3 + 1] or 1 -> [g]
+        return call slot_key_pack([fhead], [g])
+    return call slot_key_pack([cap], 1)
+
+# Replace a single slot triple in `SlotMap` (rebuilding list).
+# @pure
+# @param  sm   LIST<NUMBER>  SlotMap state.
+# @param  pos  NUMBER        Absolute index in list.
+# @param  val  NUMBER        New value.
+# @return LIST<NUMBER> Updated SlotMap.
+#[allow(W014)]
+task smap_set_raw(sm: LIST<NUMBER>, pos: NUMBER, val: NUMBER) -> LIST<NUMBER>:
+    n: NUMBER = count of [sm]
+    mut out: LIST<NUMBER> = []
+    mut i: NUMBER = 0
+    repeat [n] times:
+        if [i] == [pos]:
+            add [val] to [out]
+        else:
+            get [sm][i] or 0 -> [cur]
+            add [cur] to [out]
+        i += 1
+    return [out]
+
+# Grow `SlotMap` capacity 2x in `arena_id` and link new slots into free-list.
+# @param  arena_id  NUMBER        Arena handle.
+# @param  sm        LIST<NUMBER>  SlotMap state.
+# @return LIST<NUMBER> Grown SlotMap.
+task smap_grow(arena_id: NUMBER, sm: LIST<NUMBER>) -> LIST<NUMBER>:
+    get [sm][0] or 4 -> [cap]
+    get [sm][1] or 0 -> [len]
+    get [sm][2] or -1 -> [fhead]
+    mut ncap: NUMBER = [cap] * 2
+    if [arena_id] < 0 and [ncap] < 8:
+        ncap = 8
+    mut out: LIST<NUMBER> = [[ncap], [len], [cap]]
+    mut i: NUMBER = 0
+    repeat [cap] * 3 times:
+        get [sm][3 + [i]] or 0 -> [cur]
+        add [cur] to [out]
+        i += 1
+    mut j: NUMBER = [cap]
+    repeat [cap] times:
+        add 0 to [out]
+        add 1 to [out]
+        if [j] + 1 < [ncap]:
+            add [j] + 1 to [out]
+        else:
+            add [fhead] to [out]
+        j += 1
+    return [out]
+
+# Insert `val` into `SlotMap` in O(1) (growing in `arena_id` only if free-list empty).
+# @param  arena_id  NUMBER        Arena handle.
+# @param  sm        LIST<NUMBER>  SlotMap state.
+# @param  val       NUMBER        Value to store.
+# @return LIST<NUMBER> Updated SlotMap.
+task smap_insert(arena_id: NUMBER, sm: LIST<NUMBER>, val: NUMBER) -> LIST<NUMBER>:
+    get [sm][2] or -1 -> [fhead]
+    mut cur: LIST<NUMBER> = [sm]
+    mut idx: NUMBER = [fhead]
+    if [idx] < 0:
+        cur = call smap_grow([arena_id], [cur])
+        get [cur][2] or -1 -> [nf]
+        idx = [nf]
+    get [cur][1] or 0 -> [len]
+    get [cur][3 + [idx] * 3 + 2] or -1 -> [next_free]
+    cur = call smap_set_raw([cur], 1, [len] + 1)
+    cur = call smap_set_raw([cur], 2, [next_free])
+    cur = call smap_set_raw([cur], 3 + [idx] * 3, 1)
+    return call smap_set_raw([cur], 3 + [idx] * 3 + 2, [val])
+
+# Look up `key` in `SlotMap`, checking bounds, occupancy, and generation (ABA-safe).
+# @pure
+# @param  sm   LIST<NUMBER>  SlotMap state.
+# @param  key  NUMBER        Packed SlotKey.
+# @return Result<NUMBER, ColErr> Stored value or Empty.
+#[allow(W014)]
+task smap_get(sm: LIST<NUMBER>, key: NUMBER) -> Result<NUMBER, ColErr>:
+    get [sm][0] or 0 -> [cap]
+    idx: NUMBER = call slot_key_idx([key])
+    gen: NUMBER = call slot_key_gen([key])
+    if [idx] < 0 or [idx] >= [cap]:
+        return Err(ColErr.Empty)
+    get [sm][3 + [idx] * 3] or 0 -> [st]
+    get [sm][3 + [idx] * 3 + 1] or 0 -> [sgen]
+    if [st] != 1 or [sgen] != [gen]:
+        return Err(ColErr.Empty)
+    get [sm][3 + [idx] * 3 + 2] or 0 -> [val]
+    return Ok([val])
+
+# Return true if `key` is currently valid and occupied in `SlotMap`.
+# @pure
+# @param  sm   LIST<NUMBER>  SlotMap state.
+# @param  key  NUMBER        Packed SlotKey.
+# @return FLAG True if present and generation matches.
+task smap_contains_key(sm: LIST<NUMBER>, key: NUMBER) -> FLAG:
+    return call smap_get([sm], [key]).is_ok()
+
+# Update value at `key` in-place if generation matches.
+# @pure
+# @param  sm   LIST<NUMBER>  SlotMap state.
+# @param  key  NUMBER        Packed SlotKey.
+# @param  val  NUMBER        New value.
+# @return LIST<NUMBER> Updated SlotMap.
+task smap_set(sm: LIST<NUMBER>, key: NUMBER, val: NUMBER) -> LIST<NUMBER>:
+    if not call smap_contains_key([sm], [key]):
+        return [sm]
+    idx: NUMBER = call slot_key_idx([key])
+    return call smap_set_raw([sm], 3 + [idx] * 3 + 2, [val])
+
+# Remove `key` from `SlotMap`, increment generation (invalidating stale handles),
+# and push slot onto internal free-list.
+# @pure
+# @param  sm   LIST<NUMBER>  SlotMap state.
+# @param  key  NUMBER        Packed SlotKey.
+# @return LIST<NUMBER> Updated SlotMap.
+task smap_remove(sm: LIST<NUMBER>, key: NUMBER) -> LIST<NUMBER>:
+    if not call smap_contains_key([sm], [key]):
+        return [sm]
+    idx: NUMBER = call slot_key_idx([key])
+    get [sm][1] or 1 -> [len]
+    get [sm][2] or -1 -> [fhead]
+    get [sm][3 + [idx] * 3 + 1] or 1 -> [gen]
+    ngen: NUMBER = ([gen] % 1048575) + 1
+    mut cur: LIST<NUMBER> = call smap_set_raw([sm], 1, [len] - 1)
+    cur = call smap_set_raw([cur], 2, [idx])
+    cur = call smap_set_raw([cur], 3 + [idx] * 3, 0)
+    cur = call smap_set_raw([cur], 3 + [idx] * 3 + 1, [ngen])
+    return call smap_set_raw([cur], 3 + [idx] * 3 + 2, [fhead])
+
+# Collect all active values in `SlotMap` in slot order (`iter()`).
+# @pure
+# @param  sm  LIST<NUMBER>  SlotMap state.
+# @return LIST<NUMBER> Active values.
+#[allow(W014)]
+task smap_iter_vals(sm: LIST<NUMBER>) -> LIST<NUMBER>:
+    get [sm][0] or 0 -> [cap]
+    mut out: LIST<NUMBER> = []
+    mut i: NUMBER = 0
+    repeat [cap] times:
+        get [sm][3 + [i] * 3] or 0 -> [st]
+        if [st] == 1:
+            get [sm][3 + [i] * 3 + 2] or 0 -> [v]
+            add [v] to [out]
+        i += 1
+    return [out]
+
+# Clear all active entries in `SlotMap` while preserving capacity.
+# @param  arena_id  NUMBER        Arena handle.
+# @param  sm        LIST<NUMBER>  SlotMap state.
+# @return LIST<NUMBER> Cleared SlotMap.
+task smap_clear(arena_id: NUMBER, sm: LIST<NUMBER>) -> LIST<NUMBER>:
+    get [sm][0] or 4 -> [cap]
+    return call smap_with_capacity([arena_id], [cap])
+
+# -----------------------------------------------------------------------------
+# 7. IndexMap (Insertion-Order Preserving Map: O(1) Lookup + Dense Array)
+#    Layout: [cap, len, tombs, seed, ...buckets(cap), ...dense_entries(len)]
+#    Buckets store "-1" (empty), "-2" (tombstone), or "[dense_idx]".
+# -----------------------------------------------------------------------------
+
+# Create an `IndexMap` in `arena_id` with initial capacity `cap` and `seed`.
+# @param  arena_id  NUMBER  Arena handle.
+# @param  cap       NUMBER  Initial bucket capacity.
+# @param  seed      NUMBER  Hash seed.
+# @return LIST<TEXT> Initialized IndexMap.
+task imap_with_seed(arena_id: NUMBER, cap: NUMBER, seed: NUMBER) -> LIST<TEXT>:
+    mut req: NUMBER = [cap]
+    if [arena_id] < 0 and [req] < 4:
+        req = 4
+    p2: NUMBER = call next_pow2([req])
+    mut m: LIST<TEXT> = ["[p2]", "0", "0", "[seed]"]
+    repeat [p2] times:
+        add "-1" to [m]
+    return [m]
+
+# Create an `IndexMap` in `arena_id` with default seed.
+# @param  arena_id  NUMBER  Arena handle.
+# @param  cap       NUMBER  Initial bucket capacity.
+# @return LIST<TEXT> Initialized IndexMap.
+task imap_with_capacity(arena_id: NUMBER, cap: NUMBER) -> LIST<TEXT>:
+    return call imap_with_seed([arena_id], [cap], 987654321)
+
+# Return entry count in `IndexMap`.
+# @pure
+# @param  m  LIST<TEXT>  IndexMap state.
+# @return NUMBER Entry count.
+task imap_len(m: LIST<TEXT>) -> NUMBER:
+    return call hmap_hdr([m], 1)
+
+# Return true if `IndexMap` is empty.
+# @pure
+# @param  m  LIST<TEXT>  IndexMap state.
+# @return FLAG True if empty.
+#[allow(W014)]
+task imap_is_empty(m: LIST<TEXT>) -> FLAG:
+    return call imap_len([m]) == 0
+
+# Check whether `IndexMap` bucket value `bval` points to `key`.
+# @pure
+# @param  m     LIST<TEXT>  IndexMap state.
+# @param  bval  TEXT        Bucket string (`"-1"`, `"-2"`, or dense index).
+# @param  cap   NUMBER      Bucket capacity.
+# @param  key   SLICE       Lookup key.
+# @return FLAG True if bucket points to `key`.
+task imap_bucket_matches(m: LIST<TEXT>, bval: TEXT, cap: NUMBER, key: SLICE) -> FLAG:
+    if [bval] is "-1" or [bval] is "-2":
+        return false
+    to number [bval] -> [didx] or:
+        return false
+    get [m][4 + [cap] + [didx]] or "" -> [entry]
+    return call slot_matches_key([entry], [key])
+
+# Find bucket index for `key` in `IndexMap` (`>= 0` if found, `-1` if absent).
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  key  SLICE       Lookup key.
+# @return NUMBER Bucket index (0..cap-1) or -1.
+task imap_find_bucket(m: LIST<TEXT>, key: SLICE) -> NUMBER:
+    cap: NUMBER = call hmap_hdr([m], 0)
+    seed: NUMBER = call hmap_hdr([m], 3)
+    h: NUMBER = call hash_bytes([key], [seed])
+    mut bidx: NUMBER = [h] % [cap]
+    repeat [cap] times:
+        get [m][4 + [bidx]] or "-1" -> [bval]
+        if [bval] is "-1":
+            return -1
+        if call imap_bucket_matches([m], [bval], [cap], [key]):
+            return [bidx]
+        bidx = ([bidx] + 1) % [cap]
+    return -1
+
+# Look up `key` in `IndexMap` in O(1).
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  key  SLICE       Lookup key.
+# @return Result<TEXT, ColErr> Value string or Empty.
+task imap_get(m: LIST<TEXT>, key: SLICE) -> Result<TEXT, ColErr>:
+    bidx: NUMBER = call imap_find_bucket([m], [key])
+    if [bidx] < 0:
+        return Err(ColErr.Empty)
+    cap: NUMBER = call hmap_hdr([m], 0)
+    get [m][4 + [bidx]] or "-1" -> [bval]
+    to number [bval] -> [didx] or:
+        return Err(ColErr.Empty)
+    get [m][4 + [cap] + [didx]] or "" -> [entry]
+    entry_sl: SLICE = [entry]
+    vs: SLICE = call slot_val([entry_sl])
+    return Ok("[vs]")
+
+# Return true if `IndexMap` contains `key`.
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  key  SLICE       Lookup key.
+# @return FLAG True if present.
+task imap_contains_key(m: LIST<TEXT>, key: SLICE) -> FLAG:
+    return call imap_find_bucket([m], [key]) >= 0
+
+# Return `"key\x1fval"` entry at insertion index `idx` in O(1).
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  idx  NUMBER      Insertion-order index.
+# @return Result<TEXT, ColErr> Entry string or OutOfBounds.
+task imap_get_index(m: LIST<TEXT>, idx: NUMBER) -> Result<TEXT, ColErr>:
+    len: NUMBER = call imap_len([m])
+    if [idx] < 0 or [idx] >= [len]:
+        return Err(ColErr.OutOfBounds)
+    cap: NUMBER = call hmap_hdr([m], 0)
+    get [m][4 + [cap] + [idx]] or "" -> [entry]
+    return Ok([entry])
+
+# Find bucket slot for inserting `key` in `IndexMap`.
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  key  SLICE       Key to insert.
+# @return NUMBER Target bucket index.
+task imap_insert_bucket(m: LIST<TEXT>, key: SLICE) -> NUMBER:
+    cap: NUMBER = call hmap_hdr([m], 0)
+    seed: NUMBER = call hmap_hdr([m], 3)
+    h: NUMBER = call hash_bytes([key], [seed])
+    mut bidx: NUMBER = [h] % [cap]
+    mut first_tomb: NUMBER = -1
+    repeat [cap] times:
+        get [m][4 + [bidx]] or "-1" -> [bval]
+        if [bval] is "-1" and [first_tomb] >= 0:
+            return [first_tomb]
+        if [bval] is "-1":
+            return [bidx]
+        if [bval] is "-2" and [first_tomb] < 0:
+            first_tomb = [bidx]
+        if call imap_bucket_matches([m], [bval], [cap], [key]):
+            return [bidx]
+        bidx = ([bidx] + 1) % [cap]
+    return [first_tomb]
+
+# Rehash `IndexMap` buckets to `new_cap` in `arena_id`, preserving dense order.
+# @param  arena_id  NUMBER      Arena handle.
+# @param  m         LIST<TEXT>  IndexMap state.
+# @param  new_cap   NUMBER      New power-of-two bucket capacity.
+# @return LIST<TEXT> Rehashed IndexMap.
+task imap_rehash(arena_id: NUMBER, m: LIST<TEXT>, new_cap: NUMBER) -> LIST<TEXT>:
+    old_cap: NUMBER = call hmap_hdr([m], 0)
+    len: NUMBER = call hmap_hdr([m], 1)
+    seed: NUMBER = call hmap_hdr([m], 3)
+    mut nm: LIST<TEXT> = call imap_with_seed([arena_id], [new_cap], [seed])
+    mut i: NUMBER = 0
+    repeat [len] times:
+        get [m][4 + [old_cap] + [i]] or "" -> [entry]
+        entry_sl: SLICE = [entry]
+        k_sl: SLICE = call slot_key([entry_sl])
+        bidx: NUMBER = call imap_insert_bucket([nm], [k_sl])
+        nm = call lru_set_slot([nm], 4 + [bidx], "[i]")
+        add [entry] to [nm]
+        i += 1
+    return call lru_set_slot([nm], 1, "[len]")
+
+# Insert or update `(key, val)` in `IndexMap` preserving insertion order.
+# @param  arena_id  NUMBER      Arena handle.
+# @param  m         LIST<TEXT>  IndexMap state.
+# @param  key       SLICE       Key slice.
+# @param  val       SLICE       Value slice.
+# @return LIST<TEXT> Updated IndexMap.
+task imap_insert(arena_id: NUMBER, m: LIST<TEXT>, key: SLICE, val: SLICE) -> LIST<TEXT>:
+    cap: NUMBER = call hmap_hdr([m], 0)
+    len: NUMBER = call hmap_hdr([m], 1)
+    tombs: NUMBER = call hmap_hdr([m], 2)
+    mut cur: LIST<TEXT> = [m]
+    if ([len] + [tombs] + 1) * 4 >= [cap] * 3:
+        cur = call imap_rehash([arena_id], [cur], [cap] * 2)
+    ncap: NUMBER = call hmap_hdr([cur], 0)
+    bidx: NUMBER = call imap_insert_bucket([cur], [key])
+    get [cur][4 + [bidx]] or "-1" -> [bval]
+    if not ([bval] is "-1") and not ([bval] is "-2"):
+        to number [bval] -> [didx] or:
+            return [cur]
+        return call lru_set_slot([cur], 4 + [ncap] + [didx], "[key]\x1f[val]")
+    mut ntombs: NUMBER = call hmap_hdr([cur], 2)
+    if [bval] is "-2":
+        ntombs = [ntombs] - 1
+    nlen: NUMBER = [len] + 1
+    cur = call lru_set_slot([cur], 1, "[nlen]")
+    cur = call lru_set_slot([cur], 2, "[ntombs]")
+    cur = call lru_set_slot([cur], 4 + [bidx], "[len]")
+    add "[key]\x1f[val]" to [cur]
+    return [cur]
+
+# Remove `key` from `IndexMap` in O(1) by swapping with the last dense entry.
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  key  SLICE       Key to remove.
+# @return LIST<TEXT> Updated IndexMap.
+#[allow(W014)]
+task imap_swap_remove(m: LIST<TEXT>, key: SLICE) -> LIST<TEXT>:
+    bidx: NUMBER = call imap_find_bucket([m], [key])
+    if [bidx] < 0:
+        return [m]
+    cap: NUMBER = call hmap_hdr([m], 0)
+    len: NUMBER = call hmap_hdr([m], 1)
+    tombs: NUMBER = call hmap_hdr([m], 2)
+    seed: NUMBER = call hmap_hdr([m], 3)
+    get [m][4 + [bidx]] or "-1" -> [bval]
+    to number [bval] -> [didx] or:
+        return [m]
+    last_idx: NUMBER = [len] - 1
+    mut cur: LIST<TEXT> = [m]
+    if [didx] != [last_idx]:
+        get [cur][4 + [cap] + [last_idx]] or "" -> [last_entry]
+        le_sl: SLICE = [last_entry]
+        lk_sl: SLICE = call slot_key([le_sl])
+        lbidx: NUMBER = call imap_find_bucket([cur], [lk_sl])
+        cur = call lru_set_slot([cur], 4 + [cap] + [didx], [last_entry])
+        if [lbidx] >= 0:
+            cur = call lru_set_slot([cur], 4 + [lbidx], "[didx]")
+    cur = call lru_set_slot([cur], 4 + [bidx], "-2")
+    ntombs: NUMBER = [tombs] + 1
+    mut out: LIST<TEXT> = ["[cap]", "[last_idx]", "[ntombs]", "[seed]"]
+    mut i: NUMBER = 0
+    repeat [cap] + [last_idx] times:
+        get [cur][4 + [i]] or "-1" -> [item]
+        add [item] to [out]
+        i += 1
+    return [out]
+
+# Remove `key` from `IndexMap` in O(n), preserving exact order of remaining entries.
+# @pure
+# @param  m    LIST<TEXT>  IndexMap state.
+# @param  key  SLICE       Key to remove.
+# @return LIST<TEXT> Updated IndexMap.
+#[allow(W014)]
+task imap_shift_remove(m: LIST<TEXT>, key: SLICE) -> LIST<TEXT>:
+    bidx: NUMBER = call imap_find_bucket([m], [key])
+    if [bidx] < 0:
+        return [m]
+    cap: NUMBER = call hmap_hdr([m], 0)
+    len: NUMBER = call hmap_hdr([m], 1)
+    seed: NUMBER = call hmap_hdr([m], 3)
+    get [m][4 + [bidx]] or "-1" -> [bval]
+    to number [bval] -> [didx] or:
+        return [m]
+    nlen: NUMBER = [len] - 1
+    mut nm: LIST<TEXT> = ["[cap]", "[nlen]", "0", "[seed]"]
+    repeat [cap] times:
+        add "-1" to [nm]
+    mut i: NUMBER = 0
+    mut new_idx: NUMBER = 0
+    repeat [len] times:
+        if [i] != [didx]:
+            get [m][4 + [cap] + [i]] or "" -> [entry]
+            e_sl: SLICE = [entry]
+            k_sl: SLICE = call slot_key([e_sl])
+            nb: NUMBER = call imap_insert_bucket([nm], [k_sl])
+            nm = call lru_set_slot([nm], 4 + [nb], "[new_idx]")
+            add [entry] to [nm]
+            new_idx += 1
+        i += 1
+    return [nm]
