@@ -1,0 +1,6 @@
+[package]
+name = "chs-col"
+version = "0.1.0"
+entry = "lib/col.chs"
+
+[dependencies]

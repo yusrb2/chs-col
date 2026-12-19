@@ -1,0 +1,6 @@
+.chant-cache/
+build/
+target/
+*.o
+*.out
+*.debug
